@@ -1,0 +1,177 @@
+name: Mirror to private Gitee
+
+"on":
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gitee-mirror
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    if: github.repository == 'mniscc/poker-mystery-bounty' && github.repository_owner_id == '13886486'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GIT_TERMINAL_PROMPT: '0'
+      GIT_CONFIG_NOSYSTEM: '1'
+      GIT_CONFIG_GLOBAL: /dev/null
+    steps:
+      - name: Read branches and tags without checking out code
+        shell: bash
+        env:
+          READ_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          git init --bare --quiet --initial-branch=main source.git
+          cd source.git
+          cat > "$RUNNER_TEMP/askpass" <<'SH'
+          #!/bin/sh
+          case "$1" in
+            *Username*) printf '%s\n' x-access-token ;;
+            *Password*) printf '%s\n' "$READ_TOKEN" ;;
+            *) exit 1 ;;
+          esac
+          SH
+          chmod 700 "$RUNNER_TEMP/askpass"
+          trap 'rm -f -- "$RUNNER_TEMP/askpass"' EXIT
+          export GIT_ASKPASS="$RUNNER_TEMP/askpass" LC_ALL=C
+          git -c http.followRedirects=false fetch --no-tags --quiet \
+            https://github.com/mniscc/poker-mystery-bounty.git \
+            'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'
+          git fsck --full --strict --no-dangling
+
+      - name: Check all reachable history for sensitive files and LFS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/source.git"
+          python3 - <<'PY'
+          import re, subprocess as sp, sys
+
+          def git(*args):
+              return sp.check_output(["git", *args])
+
+          def stop(reason, oid):
+              sys.exit(f"Safety check stopped the mirror ({reason}, object {oid[:12]}). Review privately.")
+
+          # Don't print paths, content or matching credentials into Actions logs.
+          protected = re.compile(
+              r"(?i)(?:^|/)(?:\.env(?:\..*)?|\.netrc|\.npmrc|\.git-credentials|\.gitmodules|"
+              r"id_(?:ed25519|ecdsa|rsa)|credentials(?:\..*)?|secrets?(?:\..*)?|uploads|"
+              r"customer[-_]?data|seals?|scans?|backups?)(?:/|$)|"
+              r"\.(?:sqlite3?|db3?|mdb|bak|dump|pem|pfx|key|p12|kdbx|sql|tiff?|dmp|7z|rar|zip)$|"
+              r"(?:[/\\](?:cases|archive|data)[/\\].*\.(?:jpe?g|png|pdf)$)|客户资料|原始扫描|扫描原图|扫描件|印章|公章|财务数据|档案原图"
+          )
+          secret = re.compile(
+              rb"(?i)(?:-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|"
+              rb"gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{45,}|"
+              rb"(?:AKIA|ASIA)[0-9A-Z]{16}|sk-(?:proj-|ant-)?[A-Za-z0-9_-]{24,}|"
+              rb"AIza[A-Za-z0-9_-]{33}|xox[baprs]-[a-zA-Z0-9-]{15,}|"
+              rb"(?:https?|postgres(?:ql)?|mongodb|mysql|redis)://[^\s/:@]+:[^\s@]{3,}@|"
+              rb"(?:password|passwd|secret_key|private_key|api[_-]?key|access_token|auth_token)\s*['\"]?"
+              rb"\s*[:=]\s*['\"][A-Za-z0-9.+/_=-]{18,}['\"]|"
+              rb"SQLite format 3\x00|filter\s*=\s*lfs\b|version\s+https://git-lfs\.github\.com/spec/v1)"
+          )
+          # Inspect every path in every commit, including renamed files with an old blob ID.
+          for rev in git("rev-list", "--all").decode().splitlines():
+              for entry in git("ls-tree", "-rz", rev).split(b"\0"):
+                  if not entry:
+                      continue
+                  meta, path = entry.split(b"\t", 1)
+                  if meta.startswith(b"160000 ") or protected.search(path.decode(errors="replace")):
+                      stop("submodule or protected path", rev)
+          objects = git("rev-list", "--objects", "--no-object-names", "--all").splitlines()
+          with sp.Popen(["git", "cat-file", "--batch"], stdin=sp.PIPE, stdout=sp.PIPE) as proc:
+              for oid in objects:
+                  proc.stdin.write(oid + b"\n")
+                  proc.stdin.flush()
+                  got, kind, size = proc.stdout.readline().split()
+                  if got != oid or int(size) > 20 * 1024 * 1024:
+                      stop("unexpected or large object", oid.decode())
+                  data = proc.stdout.read(int(size))
+                  if len(data) != int(size) or proc.stdout.read(1) != b"\n":
+                      sys.exit("Incomplete object stream")
+                  if kind != b"tree" and secret.search(data):
+                      stop("credential, database or LFS indicator", oid.decode())
+              proc.stdin.close()
+              if proc.wait():
+                  sys.exit("Object read failed")
+          print(f"History scan passed for {len(objects)} Git objects.")
+          PY
+
+      - name: Require an authentication challenge for anonymous reads
+        shell: bash
+        run: |
+          set -euo pipefail
+          status=$(curl -q --silent --show-error --proto '=https' --max-time 25 \
+            --output /dev/null --write-out '%{http_code}' \
+            'https://gitee.com/mniscc/poker-mystery-bounty.git/info/refs?service=git-upload-pack')
+          if [[ "$status" != 401 ]]; then
+            echo "::error::Cannot confirm private destination. HTTP $status. No push."
+            exit 1
+          fi
+
+      - name: Fast-forward Gitee only and verify every branch and tag
+        shell: bash
+        env:
+          DEST: git@gitee.com:mniscc/poker-mystery-bounty.git
+          SYNC_KEY: ${{ secrets.GITEE_MIRROR_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/source.git"
+          if [[ -z "$SYNC_KEY" ]]; then
+            echo "::error::Missing Gitee deployment credential."
+            exit 1
+          fi
+          umask 077
+          printf '%s\n' 'gitee.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEKxHSJ7084RmkJ4YdEi5tngynE8aZe2uEoVVsB/OvYN' > "$RUNNER_TEMP/mirror_hosts"
+          eval "$(env -u SYNC_KEY ssh-agent -s)" >/dev/null
+          trap 'ssh-agent -k >/dev/null' EXIT
+          printf '%s\n' "$SYNC_KEY" | env -u SYNC_KEY ssh-add - >/dev/null 2>&1
+          unset SYNC_KEY
+          export GIT_SSH_COMMAND="ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile=$RUNNER_TEMP/mirror_hosts -o HostKeyAlgorithms=ssh-ed25519 -o ConnectTimeout=20 -o ForwardAgent=no"
+          python3 - <<'PY'
+          import os, subprocess as sp, sys
+
+          def git(*args):
+              return sp.check_output(["git", *args])
+
+          def remote():
+              lines = git("ls-remote", "--refs", "--heads", "--tags", os.environ["DEST"]).splitlines()
+              return {ref: oid for oid, ref in (line.split(b"\t", 1) for line in lines)}
+
+          def stop(reason):
+              sys.exit("No overwrite allowed. " + reason)
+
+          source = {ref: oid for oid, ref in (line.split(b" ", 1) for line in
+                    git("show-ref", "--heads", "--tags").splitlines())}
+          if b"refs/heads/main" not in source:
+              stop("Missing source main.")
+          current = remote()
+          for ref, old in current.items():
+              if ref not in source:
+                  stop("Gitee contains an extra branch or tag.")
+              if old == source[ref]:
+                  continue
+              if not ref.startswith(b"refs/heads/"):
+                  stop("Tag conflict.")
+              if sp.run(["git", "merge-base", "--is-ancestor", old, source[ref]],
+                        stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode != 0:
+                  stop("Independent target commit or rewritten history.")
+          if current != source:
+              # Git rejects non-fast-forwards. Never delete refs or use --mirror, --force or +.
+              sp.run(["git", "push", "--atomic", "--quiet", os.environ["DEST"],
+                      "refs/heads/*:refs/heads/*", "refs/tags/*:refs/tags/*"], check=True)
+          if remote() != source:
+              sys.exit("Branch or tag verification failed.")
+          head = git("ls-remote", "--symref", os.environ["DEST"], "HEAD").splitlines()
+          if b"ref: refs/heads/main\tHEAD" not in head or source[b"refs/heads/main"] + b"\tHEAD" not in head:
+              sys.exit("Gitee default branch or HEAD differs. Check its settings.")
+          print("Verified Gitee refs:", len(source), "main:", source[b"refs/heads/main"].decode())
+          PY
